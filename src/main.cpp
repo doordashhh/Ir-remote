@@ -35,6 +35,10 @@ uint32_t learnStarted = 0;
 String lastCaptureJson;
 String lastCaptureInfo = "No signal captured yet";
 
+// Текущий файл, который загружается с телефона на SD.
+String uploadedPath;
+String uploadedName;
+
 const char INDEX_HTML[] PROGMEM = R"HTML(
 <!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>IR Remote</title>
 <style>
@@ -55,7 +59,7 @@ async function startLearn(){try{await api('/api/learn/start',{method:'POST'});$(
 async function refreshLearn(){try{let j=await api('/api/learn/status');$('learnInfo').textContent=j.captured?'Сигнал получен: '+j.info:'Сигнал пока не получен'}catch(e){msg(e.message,true)}}
 async function saveLearned(){let name=$('learnName').value||$('cmdName').value;if(!name){alert('Введи название команды');return}let device=$('device').value;if(!device){alert('Сначала создай устройство');return}try{await api('/api/learn/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device,name})});$('learnInfo').textContent='Сохранено';$('cmdName').value='';$('learnName').value='';await loadCommands();msg('Сигнал сохранён на SD')}catch(e){msg(e.message,true)}}
 async function loadFiles(){try{let j=await api('/api/files');$('fileList').innerHTML=j.files.map(f=>`<div>📄 ${esc(f)}</div>`).join('')||'Файлов пока нет'}catch(e){$('fileList').textContent=e.message}}
-async function uploadFile(){let f=$('fileInput').files[0];if(!f){alert('Выбери JSON-файл');return}let fd=new FormData();fd.append('file',f);try{let r=await fetch('/api/upload',{method:'POST',body:fd});let j=await r.json();if(!r.ok||!j.ok)throw Error(j.error||'Ошибка загрузки');msg('Файл записан на SD: '+j.file);loadFiles()}catch(e){msg(e.message,true)}}
+async function uploadFile(){let f=$('fileInput').files[0];if(!f){alert('Выбери JSON-файл');return}let device=$('device').value;if(!device){alert('Сначала создай и выбери устройство-пульт');return}let fd=new FormData();fd.append('file',f);fd.append('device',device);try{let r=await fetch('/api/upload?device='+encodeURIComponent(device),{method:'POST',body:fd});let j=await r.json();if(!r.ok||!j.ok)throw Error(j.error||'Ошибка загрузки');msg('Кнопка «'+j.button+'» добавлена в '+device+' на SD');$('fileInput').value='';await loadCommands();loadFiles()}catch(e){msg(e.message,true)}}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}loadDevices();
 </script></body></html>
 )HTML";
@@ -79,11 +83,13 @@ bool readJsonFile(const String &path, DynamicJsonDocument &doc) {
   return !e;
 }
 bool writeJsonFile(const String &path, JsonDocument &doc) {
+  // Удаляем старый файл: FILE_WRITE сам по себе не гарантирует усечение.
+  if (SD.exists(path) && !SD.remove(path)) return false;
   File f = SD.open(path, FILE_WRITE);
   if (!f) return false;
-  f.seek(0);
   size_t n = serializeJson(doc, f);
-  f.flush(); f.close();
+  f.flush();
+  f.close();
   return n > 0;
 }
 void sendError(int code, const String &msg) {
@@ -184,22 +190,79 @@ void handleFiles() {
   sendDoc(d);
 }
 void handleUpload() {
-  if (!sdReady) return sendError(503, "SD-карта недоступна");
-  HTTPUpload &u = server.upload(); static File uploadFile; static String filename;
+  if (!sdReady) return;
+  HTTPUpload &u = server.upload();
+  static File uploadFile;
+
   if (u.status == UPLOAD_FILE_START) {
-    filename = safeId(String(u.filename).substring(0, String(u.filename).lastIndexOf('.'))) + ".json";
-    uploadFile = SD.open(String(UPLOAD_DIR) + "/" + filename, FILE_WRITE);
-  } else if (u.status == UPLOAD_FILE_WRITE) { if (uploadFile) uploadFile.write(u.buf, u.currentSize); }
-  else if (u.status == UPLOAD_FILE_END) { if (uploadFile) uploadFile.close(); }
-  else if (u.status == UPLOAD_FILE_ABORTED) { if (uploadFile) uploadFile.close(); }
+    String original = String(u.filename);
+    int dot = original.lastIndexOf('.');
+    String base = dot > 0 ? original.substring(0, dot) : original;
+    uploadedName = safeId(base) + ".json";
+    uploadedPath = String(UPLOAD_DIR) + "/" + uploadedName;
+
+    if (SD.exists(uploadedPath)) SD.remove(uploadedPath);
+    uploadFile = SD.open(uploadedPath, FILE_WRITE);
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (uploadFile) uploadFile.write(u.buf, u.currentSize);
+  } else if (u.status == UPLOAD_FILE_END) {
+    if (uploadFile) uploadFile.close();
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    if (uploadFile) uploadFile.close();
+    if (uploadedPath.length() && SD.exists(uploadedPath)) SD.remove(uploadedPath);
+    uploadedPath = "";
+    uploadedName = "";
+  }
 }
+
 void handleUploadDone() {
-  String fn = server.arg("filename");
-  // The upload handler writes the file; validate JSON before reporting success.
-  File dir = SD.open(UPLOAD_DIR); bool found = false; String foundName;
-  if (dir) { File f = dir.openNextFile(); while (f) { if (!f.isDirectory()) { DynamicJsonDocument d(12000); if (deserializeJson(d, f) == DeserializationError::Ok && d["rawData"].is<JsonArray>()) { found = true; foundName = String(f.name()).substring(String(f.name()).lastIndexOf('/') + 1); } } f.close(); f = dir.openNextFile(); } dir.close(); }
-  if (!found) return sendError(400, "JSON не содержит rawData или файл не загружен");
-  DynamicJsonDocument out(256); out["ok"] = true; out["file"] = foundName; sendDoc(out);
+  if (!sdReady) return sendError(503, "SD-карта недоступна");
+  if (!uploadedPath.length() || !SD.exists(uploadedPath))
+    return sendError(400, "Файл не загружен");
+
+  String device = server.arg("device");
+  if (!device.length())
+    return sendError(400, "Сначала выбери устройство-пульт");
+
+  DynamicJsonDocument signal(14000);
+  File f = SD.open(uploadedPath, FILE_READ);
+  if (!f) return sendError(500, "Не удалось открыть загруженный файл");
+  DeserializationError err = deserializeJson(signal, f);
+  f.close();
+
+  if (err || !signal["rawData"].is<JsonArray>() || signal["rawData"].as<JsonArray>().size() < 6)
+    return sendError(400, "Неверный JSON: нужны name и массив rawData минимум из 6 значений");
+
+  String name = signal["name"] | uploadedName.substring(0, uploadedName.lastIndexOf('.'));
+  if (!name.length()) name = "Imported signal";
+
+  DynamicJsonDocument d(14000);
+  if (!readJsonFile(devicePath(device), d))
+    return sendError(404, "Устройство-пульт не найдено");
+
+  JsonArray buttons = d["buttons"].as<JsonArray>();
+  String buttonId = safeId(name);
+  for (JsonObject existing : buttons) {
+    if ((String)(existing["id"] | "") == buttonId)
+      return sendError(409, "Кнопка с таким именем уже существует");
+  }
+
+  JsonObject b = buttons.createNestedObject();
+  b["id"] = buttonId;
+  b["name"] = name;
+  b["type"] = "raw";
+  b["frequency"] = signal["frequency"] | 38000;
+  b["rawData"] = signal["rawData"];
+
+  if (!writeJsonFile(devicePath(device), d))
+    return sendError(500, "Не удалось сохранить кнопку в файл устройства");
+
+  DynamicJsonDocument out(256);
+  out["ok"] = true;
+  out["file"] = uploadedName;
+  out["device"] = device;
+  out["button"] = name;
+  sendDoc(out);
 }
 
 void setup() {
